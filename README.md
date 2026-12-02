@@ -1,3 +1,4 @@
+> **Live API:** [https://phishguard-api-t3y7.onrender.com/docs](https://phishguard-api-t3y7.onrender.com/docs)
 # PhishGuard
 
 A phishing URL classifier with a training pipeline, a FastAPI service, a
