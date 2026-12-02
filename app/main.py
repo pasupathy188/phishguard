@@ -4,22 +4,19 @@ Serving API for the phishing classifier.
 Fixes vs. the original draft:
   - /health actually reflects reality: it will NOT report "ok" if the model
     isn't loaded, or if Kafka streaming is enabled but the consumer thread
-    has died. The original started a daemon thread that could silently die
-    on a Kafka connection error while /health kept saying everything was fine.
-  - Input is validated (empty string, oversized string, non-string) via
-    Pydantic + explicit checks -> 4xx with a clear message, not a raw
-    traceback / 500 leaking internals to the client.
+    has died.
+  - Input is validated (empty, oversized, non-string) via Pydantic -> 422,
+    never a raw traceback.
   - Structured logging instead of print().
-  - Model + feature extraction failures are caught and turned into proper
-    HTTP error responses instead of crashing the request handler.
-  - Kafka streaming is optional and config-gated (PHISHGUARD_KAFKA_ENABLED),
-    since requiring a live Kafka cluster just to serve predictions is
-    unnecessary coupling for most deployments.
+  - Model and feature extraction failures become proper HTTP errors.
+  - Kafka streaming is optional and config-gated (PHISHGUARD_KAFKA_ENABLED).
+  - /metrics exposes in-process prediction counters for observability.
 """
 import logging
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -27,9 +24,8 @@ from urllib.parse import urlparse
 import joblib
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Security, Request
-from fastapi.security import APIKeyHeader
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, field_validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -50,27 +46,35 @@ log = logging.getLogger("phishguard.api")
 app = FastAPI(title="PhishGuard", version="1.0.0")
 
 # --- Rate limiting: per-client-IP, config-driven limit ---
-limiter = Limiter(key_func=get_remote_address, default_limits=[f"{config.RATE_LIMIT_PER_MINUTE}/minute"])
+limiter = Limiter(
+    key_func=get_remote_address,
+    default_limits=[f"{config.RATE_LIMIT_PER_MINUTE}/minute"],
+)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
+
+# --- Observability: in-process counters, reset on restart ---
+# A production deployment would export these to Prometheus. Here they are
+# plain counters so /metrics works with no extra infrastructure.
+_start_time = time.time()
+_prediction_counts: Counter = Counter()
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 @app.get("/", include_in_schema=False)
 def serve_ui():
-    """Serves the simple web UI at the root path. The /predict and /health
-    JSON endpoints are unaffected - this just gives a browser something
-    friendlier than a 404 or a bare JSON API to look at."""
+    """Serves the web UI at the root path if it exists. The JSON endpoints
+    are unaffected."""
     index_path = _STATIC_DIR / "index.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="UI not found")
     return FileResponse(index_path)
 
+
 # --- API key auth ---
 # Disabled entirely if PHISHGUARD_API_KEYS is unset/empty (local dev default).
-# Set PHISHGUARD_API_KEYS (comma-separated) to enable it in any shared env.
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
@@ -111,7 +115,7 @@ def load_model():
             _decision_threshold = 0.5
         ensemble_note = " + n-gram ensemble" if _ngram_vectorizer is not None else ""
         log.info("Model loaded from %s (decision_threshold=%.2f%s)",
-                  model_path, _decision_threshold, ensemble_note)
+                 model_path, _decision_threshold, ensemble_note)
     except FileNotFoundError:
         _model_load_error = f"Model file not found at {model_path}. Run training first."
         log.error(_model_load_error)
@@ -126,10 +130,7 @@ load_model()
 def _predict_proba(feats_dict: dict, url: str) -> float:
     """
     Returns the phishing-class probability for one URL, combining the
-    lexical-feature model with the n-gram model when the ensemble is
-    enabled (falls back to the lexical model alone otherwise - fully
-    backward compatible with model files trained before the ensemble
-    existed).
+    lexical-feature model with the n-gram model when the ensemble is enabled.
     """
     X = pd.DataFrame([feats_dict])
     lgbm_proba = float(_model.predict_proba(X)[0, 1])
@@ -164,9 +165,8 @@ class PredictionResponse(BaseModel):
 @app.get("/health")
 def health():
     """
-    Honest health check. Returns 503 (not 200) if the model isn't usable,
-    so orchestrators (k8s, load balancers) correctly stop routing traffic
-    here instead of trusting a lie.
+    Honest health check. Returns 503 if the model isn't usable, so load
+    balancers stop routing traffic here.
     """
     checks = {
         "model_loaded": _model is not None,
@@ -181,11 +181,35 @@ def health():
     return {"status": "ok", **checks}
 
 
+@app.get("/metrics")
+def metrics():
+    """
+    Prediction counters since the server started. Counters reset on restart.
+    Useful for spotting traffic spikes, error rates, and the phishing ratio.
+    """
+    total = (
+        _prediction_counts["phishing"]
+        + _prediction_counts["benign"]
+        + _prediction_counts["allowlist"]
+    )
+    return {
+        "uptime_seconds": round(time.time() - _start_time, 1),
+        "model_loaded": _model is not None,
+        "decision_threshold": _decision_threshold,
+        "ensemble_enabled": _ngram_vectorizer is not None,
+        "total_predictions": total,
+        "phishing": _prediction_counts["phishing"],
+        "benign": _prediction_counts["benign"],
+        "allowlist": _prediction_counts["allowlist"],
+        "errors": _prediction_counts["errors"],
+        "streamed": _prediction_counts["streamed"],
+    }
+
+
 @app.post("/predict", response_model=PredictionResponse)
 @limiter.limit(f"{config.RATE_LIMIT_PER_MINUTE}/minute")
 def predict_url(request: Request, input: URLInput, _auth: None = Security(require_api_key)):
     if _model is None:
-        # Fail loudly and specifically, not with a generic 500 traceback.
         raise HTTPException(
             status_code=503,
             detail=f"Model not available: {_model_load_error or 'unknown load failure'}",
@@ -193,11 +217,8 @@ def predict_url(request: Request, input: URLInput, _auth: None = Security(requir
     try:
         feats = extract_features(input.url)
 
-        # Allowlist check happens BEFORE the model runs. See features.py for
-        # why this exists: the model has weak signal on bare root domains
-        # and produces false positives on major legitimate sites at the
-        # recall-tuned threshold. This is a standard known-good bypass, not
-        # a fix to the model itself.
+        # Allowlist check happens BEFORE the model runs. The model has weak
+        # signal on bare root domains, so known-good sites bypass it.
         try:
             parsed = urlparse(input.url if "//" in input.url else f"//{input.url}")
             host = parsed.hostname or ""
@@ -205,6 +226,7 @@ def predict_url(request: Request, input: URLInput, _auth: None = Security(requir
             host = ""
 
         if is_known_safe_domain(host):
+            _prediction_counts["allowlist"] += 1
             return PredictionResponse(
                 is_phishing=False,
                 confidence=1.0,
@@ -214,10 +236,12 @@ def predict_url(request: Request, input: URLInput, _auth: None = Security(requir
 
         proba = _predict_proba(feats.to_dict(), input.url)
         pred = int(proba >= _decision_threshold)
-    except Exception as e:  # noqa: BLE001 - boundary catch, never leak raw traceback to client
+    except Exception as e:  # noqa: BLE001 - never leak a raw traceback to the client
+        _prediction_counts["errors"] += 1
         log.exception("Prediction failed for input url (length=%d)", len(input.url))
         raise HTTPException(status_code=500, detail="Internal error during prediction") from e
 
+    _prediction_counts["phishing" if pred else "benign"] += 1
     return PredictionResponse(
         is_phishing=bool(pred),
         confidence=round(proba, 4),
@@ -229,12 +253,8 @@ def predict_url(request: Request, input: URLInput, _auth: None = Security(requir
 # --- Optional streaming consumer, config-gated and self-reporting ---
 def _consume_live_urls():
     """
-    Background Kafka consumer. Unlike the original draft, this:
-      - only starts if explicitly enabled via config (no hard Kafka dependency
-        to serve predictions),
-      - sets a threading.Event the /health endpoint checks, so a dead
-        consumer is visible instead of silently invisible,
-      - retries with backoff instead of dying on the first connection error.
+    Background Kafka consumer. Only starts if enabled via config, reports
+    liveness through _kafka_consumer_alive, and retries with backoff.
     """
     from kafka import KafkaConsumer  # imported lazily; not a hard dependency
 
@@ -255,8 +275,9 @@ def _consume_live_urls():
                 feats = extract_features(url)
                 proba = _predict_proba(feats.to_dict(), url)
                 pred = int(proba >= _decision_threshold)
+                _prediction_counts["streamed"] += 1
                 log.info("live_prediction is_phishing=%s conf=%.3f url=%.80s",
-                          bool(pred), proba, url)
+                         bool(pred), proba, url)
         except Exception:  # noqa: BLE001
             _kafka_consumer_alive.clear()
             log.exception("Kafka consumer error, retrying in %ds", backoff)
