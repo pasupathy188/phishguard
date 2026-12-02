@@ -2,22 +2,18 @@ services:
   api:
     build: .
     ports:
-      - "8000:8000"
-    volumes:
-      - ./model:/app/model:ro   # model is read-only in the serving container
+      - "7860:7860"
     environment:
-      - PHISHGUARD_MODEL_FILE=/app/model/phishing_model.joblib
       - PHISHGUARD_KAFKA_ENABLED=false
       - PHISHGUARD_LOG_LEVEL=INFO
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7860/health')"]
       interval: 15s
       timeout: 5s
       retries: 3
     restart: unless-stopped
 
-  # --- Kafka stack is OPTIONAL and only needed if you want streaming mode. ---
-  # Start it explicitly with: docker compose --profile streaming up
+  # --- Kafka stack is OPTIONAL. Start with: docker compose --profile streaming up ---
   zookeeper:
     image: confluentinc/cp-zookeeper:7.6.1
     profiles: ["streaming"]
