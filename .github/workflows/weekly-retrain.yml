@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -36,7 +38,7 @@ jobs:
         run: python scripts/train_model.py
         env:
           PHISHGUARD_RAW_DATA_FILE: dataset/malicious_benign_URL_dataset_v2.csv
-          PHISHGUARD_TRAIN_SAMPLE_ROWS: "1000000"
+          PHISHGUARD_TRAIN_SAMPLE_ROWS: "800000"
           PHISHGUARD_N_ESTIMATORS: "300"
           PHISHGUARD_NGRAM_ENABLED: "false"
 
@@ -58,5 +60,6 @@ jobs:
             echo "No changes to commit - model metrics unchanged."
           else
             git commit -m "Weekly retrain: $(date -u +'%Y-%m-%d')"
+            git pull --rebase origin main
             git push
           fi
